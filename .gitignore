@@ -3,6 +3,8 @@
 .env.*
 !.env.example
 config.yaml
+docker-compose.yml
+cli/
 
 # Generated image spool
 spool/
