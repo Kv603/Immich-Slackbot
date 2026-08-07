@@ -102,8 +102,10 @@ class Settings:
 
         immich_url = secret("immich_url")
         immich_key = secret("immich_api_key")
-        if bool(immich_url) != bool(immich_key):
-            raise ValueError("immich_url and immich_api_key must be supplied together")
+        if immich_url and not immich_key:
+            raise ValueError("immich_api_key is required when immich_url is set")
+        if immich_key and not immich_url:
+            raise ValueError("immich_url is required when immich_api_key is set")
 
         settings = cls(
             slack_bot_token=required("slack_bot_token"),
@@ -138,7 +140,7 @@ class Settings:
         return settings
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class ProcessedFile:
     digest: str
     asset_path: Path
@@ -146,6 +148,29 @@ class ProcessedFile:
     mime_type: str = "image/jpeg"
     source_size: int = 0
     asset_id: str | None = None
+
+    def __init__(
+        self,
+        digest: str,
+        asset_path: Path | None = None,
+        xmp_path: Path | None = None,
+        mime_type: str = "image/jpeg",
+        source_size: int = 0,
+        asset_id: str | None = None,
+        *,
+        jpg_path: Path | None = None,
+    ) -> None:
+        if asset_path is not None and jpg_path is not None and asset_path != jpg_path:
+            raise ValueError("asset_path and jpg_path refer to different files")
+        selected_path = asset_path if asset_path is not None else jpg_path
+        if selected_path is None or xmp_path is None:
+            raise TypeError("ProcessedFile requires asset_path (or legacy jpg_path) and xmp_path")
+        object.__setattr__(self, "digest", digest)
+        object.__setattr__(self, "asset_path", Path(selected_path))
+        object.__setattr__(self, "xmp_path", Path(xmp_path))
+        object.__setattr__(self, "mime_type", mime_type)
+        object.__setattr__(self, "source_size", source_size)
+        object.__setattr__(self, "asset_id", asset_id)
 
     @property
     def jpg_path(self) -> Path:
@@ -244,6 +269,16 @@ def identify_media_type(slack_file: dict[str, Any]) -> MediaType | None:
     return None
 
 
+def media_type_for_path(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix == ".png":
+        return "image/png"
+    video = VIDEO_EXTENSIONS.get(suffix)
+    if video:
+        return video[1]
+    return "image/jpeg"
+
+
 def validate_video(data: bytes, extension: str) -> None:
     if extension == "avi":
         valid = len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"AVI "
@@ -277,9 +312,19 @@ def validate_image(data: bytes) -> tuple[Image.Image, str]:
         image.load()
         if image.format not in ("JPEG", "PNG"):
             raise ValueError("decoded image is not JPEG or PNG")
+        if detected_format == "PNG" and ("A" in image.getbands() or "transparency" in image.info):
+            return image.convert("RGBA"), detected_format
         return image.convert("RGB"), detected_format
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise ValueError(f"malformed image: {exc}") from exc
+
+
+def validate_jpeg(data: bytes) -> Image.Image:
+    """Backward-compatible strict JPEG validator used by existing callers/tests."""
+    image, detected_format = validate_image(data)
+    if detected_format != "JPEG":
+        raise ValueError(f"expected JPEG data, got {detected_format}")
+    return image
 
 
 def load_font(path: str | None, size: int) -> ImageFont.ImageFont:
@@ -400,7 +445,7 @@ class ImmichClient:
         asset_path: Path,
         xmp_path: Path,
         created_at: datetime,
-        mime_type: str,
+        mime_type: str | None = None,
     ) -> str | None:
         if not self.enabled:
             return None
@@ -413,10 +458,11 @@ class ImmichClient:
             "fileModifiedAt": stamp,
             "isFavorite": "false",
         }
+        upload_mime_type = mime_type or media_type_for_path(asset_path)
         try:
             with asset_path.open("rb") as asset, xmp_path.open("rb") as xmp:
                 files = {
-                    "assetData": (asset_path.name, asset, mime_type),
+                    "assetData": (asset_path.name, asset, upload_mime_type),
                     "sidecarData": (xmp_path.name, xmp, "application/rdf+xml"),
                 }
                 response = requests.post(endpoint, headers=self.headers, data=data, files=files, timeout=self.timeout)
