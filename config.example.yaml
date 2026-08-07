@@ -6,7 +6,22 @@
 # Emoji names may be written with or without surrounding colons.
 watch_reactions:
   - ":camera_with_flash:"
+negative_reactions:
+  - ":thumbsdown:"
+  - ":x:"
+  - ":no_entry_sign:"
 success_reaction: ":white_check_mark:"
+retracted_reaction: ":ballot_box_with_check:"
+
+# Slack user IDs or names. Workspace admins and owners are always privileged.
+privileged_users: []
+# Reactions from these users and reactions on their posts are ignored.
+ignored_users: []
+
+# Per-file and cumulative supported-attachment limits. Integer values are bytes;
+# strings accept B, KB, MB, GB, KiB, MiB, or GiB suffixes.
+file_max: 25MB
+attachments_max: 25MB
 
 spool_folder: "./spool"
 log_level: "INFO"
@@ -17,7 +32,7 @@ log_level: "INFO"
 # immich_api_key: "..."
 immich_timeout_seconds: 60
 
-# Text burned into the image.
+# Text burned into JPEG and PNG images. Video files are stored unchanged.
 font_path: null       # e.g. /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
 font_size: 28
 margin: 16
