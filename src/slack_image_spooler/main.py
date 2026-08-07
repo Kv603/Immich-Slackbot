@@ -8,6 +8,7 @@ import os
 import re
 import struct
 import tempfile
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,7 +18,6 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 import requests
 import xxhash
 import yaml
-from dotenv import dotenv_values
 from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
@@ -27,7 +27,7 @@ from slack_sdk.errors import SlackApiError
 LOG = logging.getLogger("slack_image_spooler")
 JPEG_SOI = b"\xff\xd8"
 JPEG_COM = 0xFE
-SUPPORTED_MIMES = {"image/jpeg", "image/jpg", "image/pjpeg"}
+SUPPORTED_MIMES = {"image/jpeg", "image/jpg", "image/pjpeg", "image/png"}
 TAG_RE = re.compile(r"<[^>]+>")
 SLACK_LINK_RE = re.compile(r"<([^>|]+)\|([^>]+)>")
 SLACK_ENTITY_RE = re.compile(r"<([@#!])([A-Z0-9]+)>")
@@ -51,24 +51,14 @@ class Settings:
     log_level: str
 
     @classmethod
-    def load(cls, path: Path, env_path: Path | None = None) -> "Settings":
-        # Secrets in config.yaml take precedence. Missing secrets fall back to
-        # environment variables populated from .env. By default, use a .env
-        # next to config.yaml; an explicit --env-file may override that path.
-        dotenv_path = env_path if env_path is not None else path.parent / ".env"
-        dotenv = dotenv_values(dotenv_path) if dotenv_path.is_file() else {}
-
+    def load(cls, path: Path) -> "Settings":
         with path.open("r", encoding="utf-8") as fh:
             raw = yaml.safe_load(fh) or {}
         if not isinstance(raw, dict):
             raise ValueError("config.yaml must contain a mapping")
 
-        def secret(name: str) -> Any:
-            env_name = name.upper()
-            return raw.get(name) or os.getenv(env_name) or dotenv.get(env_name)
-
         def required(name: str) -> str:
-            value = secret(name)
+            value = raw.get(name) or os.getenv(name.upper())
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"missing required setting: {name}")
             return value.strip()
@@ -79,10 +69,10 @@ class Settings:
         if not isinstance(watch, list) or not all(isinstance(x, str) for x in watch):
             raise ValueError("watch_reactions must be a string or list of strings")
 
-        immich_url = secret("immich_url")
-        immich_key = secret("immich_api_key")
+        immich_url = raw.get("immich_url")
+        immich_key = raw.get("immich_api_key")
         if bool(immich_url) != bool(immich_key):
-            raise ValueError("immich_url and immich_api_key must be supplied together")
+            raise ValueError(f"immich_url {immich_url} and immich_api_key must be supplied together")
 
         settings = cls(
             slack_bot_token=required("slack_bot_token"),
@@ -134,19 +124,24 @@ def clean_description(text: str) -> str:
     return " ".join(text.split())
 
 
-def validate_jpeg(data: bytes) -> Image.Image:
+def validate_image(data: bytes) -> tuple[Image.Image, str]:
+    """Validate image data and return (image, format).
+
+    Format is 'JPEG' or 'PNG'.
+    """
     try:
         with Image.open(io.BytesIO(data)) as probe:
-            if probe.format != "JPEG":
-                raise ValueError(f"expected JPEG data, got {probe.format or 'unknown'}")
+            if probe.format not in ("JPEG", "PNG"):
+                raise ValueError(f"expected JPEG or PNG data, got {probe.format or 'unknown'}")
+            detected_format = probe.format
             probe.verify()
         image = Image.open(io.BytesIO(data))
         image.load()
-        if image.format != "JPEG":
-            raise ValueError("decoded image is not JPEG")
-        return image.convert("RGB")
+        if image.format not in ("JPEG", "PNG"):
+            raise ValueError("decoded image is not JPEG or PNG")
+        return image.convert("RGB"), detected_format
     except (UnidentifiedImageError, OSError, ValueError) as exc:
-        raise ValueError(f"malformed JPEG: {exc}") from exc
+        raise ValueError(f"malformed image: {exc}") from exc
 
 
 def load_font(path: str | None, size: int) -> ImageFont.ImageFont:
@@ -162,7 +157,15 @@ def load_font(path: str | None, size: int) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
-def burn_overlay(image: Image.Image, lines: list[str], settings: Settings) -> bytes:
+def burn_overlay(image: Image.Image, lines: list[str], settings: Settings, format: str) -> bytes:
+    """Render overlay text on image and save in the specified format.
+
+    Args:
+        image: PIL Image object
+        lines: List of text lines to draw
+        settings: Settings object with font/margin config
+        format: 'JPEG' or 'PNG'
+    """
     draw = ImageDraw.Draw(image, "RGBA")
     font = load_font(settings.font_path, settings.font_size)
     text = "\n".join(lines)
@@ -180,7 +183,10 @@ def burn_overlay(image: Image.Image, lines: list[str], settings: Settings) -> by
         stroke_fill=(0, 0, 0, 255),
     )
     output = io.BytesIO()
-    image.save(output, format="JPEG", quality=settings.jpeg_quality, optimize=True)
+    if format == "PNG":
+        image.save(output, format="PNG", optimize=True)
+    else:
+        image.save(output, format="JPEG", quality=settings.jpeg_quality, optimize=True)
     return output.getvalue()
 
 
@@ -341,12 +347,27 @@ class SlackImageSpooler:
         self.immich = ImmichClient(settings)
         self.app = App(token=settings.slack_bot_token)
         self.app.event("reaction_added")(self.on_reaction_added)
+        # Lock for thread-safe WebClient API calls
+        self._client_lock = threading.Lock()
 
     def on_reaction_added(self, event: dict[str, Any], client: WebClient, logger: logging.Logger) -> None:
+        # Spawn background thread to avoid blocking the Socket Mode connection.
+        # The event handler must return quickly to keep pings alive (default: 10s interval).
+        # Note: Don't pass the request-scoped logger to the background thread;
+        # use the module-level LOG instead, which is thread-safe.
+        thread = threading.Thread(
+            target=self._handle_reaction_async,
+            args=(event, client),
+            daemon=False,
+        )
+        thread.start()
+
+    def _handle_reaction_async(self, event: dict[str, Any], client: WebClient) -> None:
         try:
             self._handle_reaction(event, client)
         except Exception:
-            logger.exception("Unhandled error while processing reaction event")
+            # Use module-level LOG which is thread-safe, not the request-scoped logger
+            LOG.exception("Unhandled error while processing reaction event")
 
     def _handle_reaction(self, event: dict[str, Any], client: WebClient) -> None:
         reaction = normalize_emoji(str(event.get("reaction", "")))
@@ -362,25 +383,41 @@ class SlackImageSpooler:
             LOG.warning("reaction event missing channel or message timestamp")
             return
 
-        channel_info = client.conversations_info(channel=channel_id)["channel"]
+        # Use lock for WebClient API calls to ensure thread safety
+        with self._client_lock:
+            try:
+                channel_info = client.conversations_info(channel=channel_id)["channel"]
+            except Exception as exc:
+                LOG.warning("Could not get channel info for %s: %s", channel_id, exc)
+                return
+
         if channel_info.get("is_private") or not channel_info.get("is_channel") or not channel_info.get("is_member"):
             LOG.warning("Skipping channel %s because it is not an invited public channel", channel_id)
             return
         channel_name = str(channel_info.get("name") or channel_id)
 
-        message = self._fetch_message(client, channel_id, message_ts)
+        with self._client_lock:
+            message = self._fetch_message(client, channel_id, message_ts)
         if not message:
             LOG.warning("Could not find reacted-to message %s in channel %s", message_ts, channel_id)
             return
+
         user_id = str(message.get("user") or event.get("item_user") or "unknown")
-        user_info = client.users_info(user=user_id).get("user", {})
+
+        with self._client_lock:
+            try:
+                user_info = client.users_info(user=user_id).get("user", {})
+            except Exception as exc:
+                LOG.warning("Could not get user info for %s: %s", user_id, exc)
+                user_info = {}
+
         handle = str(user_info.get("name") or user_info.get("profile", {}).get("display_name") or user_id)
         text = str(message.get("text") or "")
         posted_at = datetime.fromtimestamp(float(message_ts), tz=timezone.utc)
 
         processed: list[ProcessedFile] = []
         for slack_file in message.get("files") or []:
-            if not self._looks_like_jpeg(slack_file):
+            if not self._is_supported_image(slack_file):
                 continue
             result = self._process_file(
                 slack_file=slack_file,
@@ -410,14 +447,14 @@ class SlackImageSpooler:
                 self._rename_uploaded_file(item)
 
         if added_asset_ids:
-            try:
-                client.reactions_add(channel=channel_id, timestamp=message_ts, name=self.settings.success_reaction)
-            except SlackApiError as exc:
-                if exc.response.get("error") != "already_reacted":
-                    LOG.warning("Could not add success reaction: %s", exc)
+            with self._client_lock:
+                try:
+                    client.reactions_add(channel=channel_id, timestamp=message_ts, name=self.settings.success_reaction)
+                except SlackApiError as exc:
+                    if exc.response.get("error") != "already_reacted":
+                        LOG.warning("Could not add success reaction: %s", exc)
 
-    @staticmethod
-    def _fetch_message(client: WebClient, channel_id: str, message_ts: str) -> dict[str, Any] | None:
+    def _fetch_message(self, client: WebClient, channel_id: str, message_ts: str) -> dict[str, Any] | None:
         response = client.conversations_replies(channel=channel_id, ts=message_ts, limit=1, inclusive=True)
         for message in response.get("messages", []):
             if str(message.get("ts")) == message_ts:
@@ -425,10 +462,10 @@ class SlackImageSpooler:
         return None
 
     @staticmethod
-    def _looks_like_jpeg(slack_file: dict[str, Any]) -> bool:
+    def _is_supported_image(slack_file: dict[str, Any]) -> bool:
         mimetype = str(slack_file.get("mimetype") or "").lower()
         name = str(slack_file.get("name") or "").lower()
-        return mimetype in SUPPORTED_MIMES or name.endswith((".jpg", ".jpeg"))
+        return mimetype in SUPPORTED_MIMES or name.endswith((".jpg", ".jpeg", ".png"))
 
     def _process_file(
         self,
@@ -459,22 +496,36 @@ class SlackImageSpooler:
 
         digest = xxhash.xxh3_64_hexdigest(original)
         channel_dir = self.settings.spool_folder / safe_path_component(channel_name, channel_id_fallback(channel_name))
-        jpg_path = channel_dir / f"{digest}.jpg"
-        xmp_path = channel_dir / f"{digest}.jpg.xmp"
-        if jpg_path.exists() or xmp_path.exists() or any(channel_dir.glob(f"*_{digest}.jpg")) or any(channel_dir.glob(f"*_{digest}.jpg.xmp")):
-            LOG.warning("Skipping duplicate image %s; spool file already exists", digest)
-            return None
 
         try:
-            image = validate_jpeg(original)
+            image, image_format = validate_image(original)
         except ValueError as exc:
             LOG.warning("Skipping malformed image %s: %s", slack_file.get("id"), exc)
             return None
 
+        # Determine file extension
+        ext = "png" if image_format == "PNG" else "jpg"
+        img_path = channel_dir / f"{digest}.{ext}"
+        xmp_path = channel_dir / f"{digest}.{ext}.xmp"
+
+        # Check for duplicates (check both jpg and png variants)
+        if img_path.exists() or xmp_path.exists():
+            LOG.warning("Skipping duplicate image %s; spool file already exists", digest)
+            return None
+        # Also check for existing renames with asset IDs
+        for existing_ext in ("jpg", "png"):
+            if any(channel_dir.glob(f"*_{digest}.{existing_ext}")) or any(channel_dir.glob(f"*_{digest}.{existing_ext}.xmp")):
+                LOG.warning("Skipping duplicate image %s; spool file already exists", digest)
+                return None
+
         overlay = [f"@{handle} ({user_id})", f"#{channel_name}"]
-        rendered = burn_overlay(image, overlay, self.settings)
-        comment = f"messageID={message_ts}; channel=#{channel_name}; slack_handle=@{handle}"
-        rendered = insert_jpeg_comment(rendered, comment)
+        rendered = burn_overlay(image, overlay, self.settings, image_format)
+
+        # Only add JPEG comment to JPEG files
+        if image_format == "JPEG":
+            comment = f"messageID={message_ts}; channel=#{channel_name}; slack_handle=@{handle}"
+            rendered = insert_jpeg_comment(rendered, comment)
+
         xmp = build_xmp(
             channel=channel_name,
             handle=f"@{handle}",
@@ -483,24 +534,29 @@ class SlackImageSpooler:
         )
 
         try:
-            atomic_write(jpg_path, rendered)
+            atomic_write(img_path, rendered)
             atomic_write(xmp_path, xmp)
         except Exception:
-            jpg_path.unlink(missing_ok=True)
+            img_path.unlink(missing_ok=True)
             xmp_path.unlink(missing_ok=True)
             raise
 
-        LOG.info("Wrote %s and %s", jpg_path, xmp_path)
-        asset_id = self.immich.upload(jpg_path, xmp_path, posted_at) if self.immich.enabled else None
-        return ProcessedFile(digest=digest, jpg_path=jpg_path, xmp_path=xmp_path, asset_id=asset_id)
+        LOG.info("Wrote %s and %s", img_path, xmp_path)
+        asset_id = None
+        if self.immich.enabled:
+            asset_id = self.immich.upload(img_path, xmp_path, posted_at)
+        return ProcessedFile(digest=digest, jpg_path=img_path, xmp_path=xmp_path, asset_id=asset_id)
 
     @staticmethod
     def _rename_uploaded_file(item: ProcessedFile) -> None:
         if not item.asset_id:
             return
         safe_asset_id = safe_path_component(item.asset_id, "asset")
-        new_jpg = item.jpg_path.with_name(f"{safe_asset_id}_{item.digest}.jpg")
-        new_xmp = item.xmp_path.with_name(f"{safe_asset_id}_{item.digest}.jpg.xmp")
+        # Extract extension from the original path to handle both .jpg and .png
+        img_ext = item.jpg_path.suffix  # e.g., ".jpg" or ".png"
+        xmp_ext = item.xmp_path.suffix  # e.g., ".xmp"
+        new_jpg = item.jpg_path.with_name(f"{safe_asset_id}_{item.digest}{img_ext}")
+        new_xmp = item.xmp_path.with_name(f"{safe_asset_id}_{item.digest}{img_ext}{xmp_ext}")
         try:
             if new_jpg.exists() or new_xmp.exists():
                 LOG.warning("Cannot rename %s because destination already exists", item.jpg_path)
@@ -517,7 +573,7 @@ class SlackImageSpooler:
 
     def run(self) -> None:
         LOG.info("Watching reactions: %s", ", ".join(sorted(self.settings.watch_reactions)))
-        SocketModeHandler(self.app, self.settings.slack_app_token).start()
+        SocketModeHandler(self.app, self.settings.slack_app_token,ping_interval=10).start()
 
 
 def channel_id_fallback(channel_name: str) -> str:
@@ -527,18 +583,12 @@ def channel_id_fallback(channel_name: str) -> str:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Spool JPEGs from reacted-to Slack messages")
     parser.add_argument("--config", type=Path, default=Path("config.yaml"))
-    parser.add_argument(
-        "--env-file",
-        type=Path,
-        default=None,
-        help="optional .env file; defaults to .env beside config.yaml",
-    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    settings = Settings.load(args.config, args.env_file)
+    settings = Settings.load(args.config)
     logging.basicConfig(
         level=getattr(logging, settings.log_level, logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
