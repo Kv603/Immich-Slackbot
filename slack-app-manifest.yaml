@@ -1,0 +1,38 @@
+_metadata:
+  major_version: 1
+  minor_version: 1
+
+display_information:
+  name: Slack Image Spooler
+  description: Spools JPEG attachments selected by emoji reactions and optionally uploads them to Immich.
+  background_color: "#2C2D30"
+
+features:
+  bot_user:
+    display_name: Slack Image Spooler
+    always_online: false
+
+  app_home:
+    home_tab_enabled: false
+    messages_tab_enabled: false
+    messages_tab_read_only_enabled: true
+
+oauth_config:
+  scopes:
+    bot:
+      - channels:history
+      - channels:read
+      - files:read
+      - reactions:read
+      - reactions:write
+      - users:read
+
+settings:
+  event_subscriptions:
+    bot_events:
+      - reaction_added
+  interactivity:
+    is_enabled: false
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

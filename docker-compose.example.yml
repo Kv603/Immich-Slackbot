@@ -1,0 +1,9 @@
+services:
+  slack-image-spooler:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./config.yaml:/config/config.yaml:ro
+      - ./spool:/spool

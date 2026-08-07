@@ -1,0 +1,24 @@
+# Slack credentials. Socket Mode requires both tokens. They may be set here,
+# or omitted and supplied as SLACK_BOT_TOKEN and SLACK_APP_TOKEN in .env.
+# slack_bot_token: "xoxb-..."
+# slack_app_token: "xapp-..."
+
+# Emoji names may be written with or without surrounding colons.
+watch_reactions:
+  - ":camera_with_flash:"
+success_reaction: ":white_check_mark:"
+
+spool_folder: "./spool"
+log_level: "INFO"
+
+# Optional Immich upload settings. Omit both to spool locally only.
+# These may instead be supplied as IMMICH_URL and IMMICH_API_KEY in .env.
+# immich_url: "https://photos.example.com"
+# immich_api_key: "..."
+immich_timeout_seconds: 60
+
+# Text burned into the image.
+font_path: null       # e.g. /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+font_size: 28
+margin: 16
+jpeg_quality: 95
