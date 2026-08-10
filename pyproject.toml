@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "slack-image-spooler"
-version = "0.2.1"
-description = "Spool and optionally upload Slack image attachments selected by reactions"
+version = "0.3.0"
+description = "Spool and optionally upload Slack image and video attachments selected by reactions"
 requires-python = ">=3.11"
 dependencies = [
   "Pillow>=10.4,<12",

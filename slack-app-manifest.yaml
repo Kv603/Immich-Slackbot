@@ -4,7 +4,7 @@ _metadata:
 
 display_information:
   name: Slack Image Spooler
-  description: Spools JPEG attachments selected by emoji reactions and optionally uploads them to Immich.
+  description: Spools image and video attachments selected by emoji reactions and optionally uploads them to Immich.
   background_color: "#2C2D30"
 
 features:
